@@ -198,7 +198,27 @@ def run(p, port):
     log("login page ok, fields:",
         json.dumps(page.evaluate("()=>[...document.querySelectorAll('input')].map(e=>e.name)"), ensure_ascii=False))
 
-    # 1) 登录
+    # 1) 登录（最多 3 轮；解盾后必须等 CF 验证落地再提交，否则 POST 被静默丢弃）
+    def wait_cf_ready(timeout=25):
+        """坑2/坑14：整站挑战标题消失 ≠ CF 验证完成。等表单出现后再固定 8s，
+        并轮询 cf-turnstile-response，给 CF 的 oneshot/token 回填留出时间。"""
+        t0 = time.time()
+        tok_len = -1
+        while time.time() - t0 < timeout:
+            try:
+                has_form = page.evaluate("() => !!document.querySelector('input[name=username]')")
+                tok_len = page.evaluate("""() => {
+                    const e = document.querySelector('[name="cf-turnstile-response"]');
+                    return e ? (e.value || '').length : -1;
+                }""")
+            except Exception:
+                has_form, tok_len = False, -1
+            if has_form and "Just a moment" not in page.title() and "Cierpliwo" not in page.title():
+                break
+            page.wait_for_timeout(1000)
+        page.wait_for_timeout(8000)   # 关键：CF 验证需要时间，早提交等于没提交
+        log("cf ready: form/token len =", tok_len)
+
     login_resps = []
     all_reqs = []
     def on_resp(r):
@@ -223,7 +243,17 @@ def run(p, port):
     page.on("request", on_req)
     console = []
     page.on("console", lambda m: console.append(f"{m.type}: {m.text[:150]}"))
-    if "/auth/login" in page.url:
+    login_ok = False
+    for li in range(3):
+        if "/auth/login" not in page.url:
+            login_ok = True
+            break
+        if li > 0:
+            log(f"  登录重试 #{li+1}：重新加载登录页")
+            nav(BASE + "/auth/login", 6000)
+            if "Just a moment" in page.title() or "Cierpliwo" in page.title():
+                solve(page, budget=120)
+        wait_cf_ready()                       # 每轮提交前都等 CF 落地
         try:
             page.click("input[name=username]")
             page.keyboard.type(EMAIL, delay=40)
@@ -235,7 +265,7 @@ def run(p, port):
             ), ensure_ascii=False)[:200])
             # 先试回车（表单原生提交），再试点按钮
             page.keyboard.press("Enter")
-            page.wait_for_timeout(8000)
+            page.wait_for_timeout(9000)
             if "/auth/login" in page.url:
                 log("回车没走，改点按钮")
                 for sel in ["button:has-text('Zaloguj się do panelu')", "button[type=submit]",
@@ -248,14 +278,18 @@ def run(p, port):
                         continue
                 page.wait_for_timeout(10000)
         except Exception as e:
-            die(f"登录表单填写失败: {str(e)[:120]}")
+            log(f"  第{li+1}轮填表异常: {str(e)[:120]}")
         log("after login:", page.url)
         log("POST reqs seen:", json.dumps(all_reqs[-5:], ensure_ascii=False)[:400])
         log("POST resps:", json.dumps(login_resps[-4:], ensure_ascii=False)[:600])
         log("console:", json.dumps(console[-8:], ensure_ascii=False)[:500])
-        if "/auth/login" in page.url:
-            log("page text:", body()[:300])
-            die("登录失败（表单没提交成功 / 账号密码不对 / 被盾拦）")
+        if "/auth/login" not in page.url:
+            login_ok = True
+            break
+        log(f"  第{li+1}轮仍在登录页（POST 多半被 CF 静默丢弃），重试")
+    if not login_ok:
+        log("page text:", body()[:300])
+        die("登录失败（3 轮均被 CF 静默丢弃 / 账号密码不对 / 出口被挡）")
 
     # 2) 打开服务器页，读续期前有效期
     nav(f"{BASE}/server/{UUID}", 7000)
