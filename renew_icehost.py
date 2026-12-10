@@ -173,28 +173,34 @@ def run(p, port):
         try: return " ".join((page.evaluate("document.body.innerText") or "").split())
         except Exception: return ""
 
-    # 0) 站点可达性（CF 挑战最多解 3 轮）
+    # 0) 站点可达性（CF 挑战最多解 3 轮；含 IceHost 自定义 "WAF Challange" 整站 managed challenge）
+    def cf_blocked(t, txt=""):
+        return ("Just a moment" in t or "Cierpliwo" in t
+                or "WAF Challange" in t or "WAF Challange" in (txt or ""))
     ok_page = False
+    waf_tries = 0
     for attempt in range(3):
         nav(BASE + "/auth/login", 6000)
         t = page.title()
         log(f"after login-page (try {attempt+1}):", page.url, "|", t)
-        if "Just a moment" in t or "Cierpliwo" in t:
-            log("  -> 还在 CF 挑战，再解一轮")
-            if solve(page, budget=120):
-                page.wait_for_timeout(3000)
-                t = page.title()
-                log("  -> 解盾后 title:", t)
-            else:
-                log("  -> 本轮解盾失败")
-        if "Just a moment" not in t and "Cierpliwo" not in t:
-            ok_page = True
-            break
+        if not cf_blocked(t, body()):
+            ok_page = True; break
+        if "WAF Challange" in t or "WAF Challange" in body():
+            # 整站 WAF managed challenge(refresh=360):收紧时等不过就 die,波动松了 360s 内自动 reload 放行
+            waf_tries += 1
+            if waf_tries >= 2:
+                die(f"整站 WAF managed challenge 未过(等 2×360s),需 CF 信任波动/干净出口 title={t}")
+            log(f"  -> WAF managed challenge,等 refresh(第 {waf_tries} 次,360s)")
+            page.wait_for_timeout(360000)
+            continue
+        log("  -> CF 挑战，再解一轮")
+        if solve(page, budget=150):
+            page.wait_for_timeout(3000)
     if not ok_page:
-        die(f"Cloudflare 挑战未通过（runner 出口被挡）title={page.title()}")
+        die(f"CF 挑战未通过 title={page.title()}")
     txt = body()
-    if "WAF Challange" in txt or page.title().strip().endswith("- Block"):
-        die(f"被面板 WAF 挡住 (title={page.title()})")
+    if page.title().strip().endswith("- Block"):
+        die(f"被面板 Block 挡住 (title={page.title()})")
     log("login page ok, fields:",
         json.dumps(page.evaluate("()=>[...document.querySelectorAll('input')].map(e=>e.name)"), ensure_ascii=False))
 
